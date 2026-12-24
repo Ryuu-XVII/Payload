@@ -1,11 +1,12 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { AppState, Linking, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { AppState, Linking, Pressable, ScrollView, StyleSheet, Switch, Text, useWindowDimensions, View } from 'react-native';
 import { device, installer } from './client';
-import { AppBar, Button, Notice, styles, useTheme } from './ui';
+import { AppBar, Button, Glyph, Notice, styles, type ThemePreference, useTheme } from './ui';
 import type { useUpdateNotifications } from './update-notifications';
 
 type Props = {
   back: () => void;
+  setTheme: (theme: ThemePreference) => void;
   updateVersion?: string;
   checkUpdates: () => void;
   viewUpdate: () => void;
@@ -20,6 +21,12 @@ type Props = {
   signingOut: boolean;
 };
 
+const themes = [
+  { value: 'dark', name: 'Dark', icon: 'moon' },
+  { value: 'light', name: 'Light', icon: 'sun' },
+  { value: 'device', name: 'Device', icon: 'smartphone' },
+] as const;
+
 function Section({ title, children }: { title: string; children: ReactNode }) {
   const { colors } = useTheme();
   return (
@@ -31,10 +38,11 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 }
 
 export function SettingsPage({
-  back, updateVersion, checkUpdates, viewUpdate, checking, checked, busy, error, notifications,
+  back, setTheme, updateVersion, checkUpdates, viewUpdate, checking, checked, busy, error, notifications,
   notificationsReady, editAccess, signOut, signingOut,
 }: Props) {
-  const { colors } = useTheme();
+  const { colors, preference } = useTheme();
+  const { width, fontScale } = useWindowDimensions();
   const [canInstall, setCanInstall] = useState<boolean>();
   const [settingsError, setSettingsError] = useState<string>();
 
@@ -66,6 +74,24 @@ export function SettingsPage({
       <ScrollView contentContainerStyle={[styles.center, styles.content, layout.screen]}>
         {error && <Notice message={error} error />}
         {settingsError && <Notice message={settingsError} error />}
+        <View style={layout.section}>
+          <Text accessibilityRole="header" style={[styles.sectionTitle, { color: colors.ink }]}>Appearance</Text>
+          <View accessibilityRole="radiogroup" style={[layout.themes, width / fontScale < 344 && layout.stacked, { backgroundColor: colors.panel }]}>
+            {themes.map(({ value, name, icon }) => {
+              const selected = value === preference;
+              const color = selected ? colors.onAccent : colors.ink;
+              return (
+                <Pressable key={value} accessibilityRole="radio" accessibilityState={{ checked: selected }}
+                  accessibilityLabel={value === 'device' ? 'Use device theme' : name}
+                  onPress={() => setTheme(value)} android_ripple={{ color: '#A9BFE74D' }}
+                  style={[layout.theme, selected && { backgroundColor: colors.accent }]}>
+                  <Glyph name={icon} size={16} color={color} />
+                  <Text style={[styles.compactLabel, { color }]}>{name}</Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </View>
         <Section title="Payload updates">
           <Text style={[styles.rowTitle, { color: colors.ink }]}>Installed version {appVersion}</Text>
           {updateVersion && <Text accessibilityLiveRegion="polite" style={caption}>Version {updateVersion} is ready to download.</Text>}
@@ -91,7 +117,8 @@ export function SettingsPage({
               trackColor={{ false: colors.line, true: colors.accent }} />}
           </View>
           {notifications.error && <Notice message={notifications.error} error />}
-          {notifications.available && <Button type="text" onPress={() => openAndroidSettings(Linking.openSettings)}>Open Android app settings</Button>}
+          <Text style={caption}>Use Android app settings to control download progress notifications.</Text>
+          <Button type="text" onPress={() => openAndroidSettings(Linking.openSettings)}>Open Android app settings</Button>
         </Section>
         <Section title="Installations">
           <Text style={[styles.rowTitle, { color: colors.ink }]}>Install apps from Payload</Text>
@@ -117,6 +144,9 @@ export function SettingsPage({
 }
 
 const layout = StyleSheet.create({
+  themes: { flexDirection: 'row', borderRadius: 20, padding: 5 },
+  stacked: { flexDirection: 'column' },
+  theme: { flexGrow: 1, minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 7, borderRadius: 16, overflow: 'hidden' },
   screen: { paddingTop: 15, gap: 23 },
   section: { gap: 9 },
   panel: { borderWidth: StyleSheet.hairlineWidth, borderRadius: 20, padding: 15, gap: 8, alignItems: 'flex-start' },

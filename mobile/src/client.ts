@@ -14,11 +14,24 @@ export type CatalogApp = {
   packageId: string;
   name: string;
   icon: string;
+  // Absent when the store's Worker predates these fields.
+  publishedAt?: number;
+  firstPublishedAt?: number;
   latest: Release;
   compatible: Release | null;
 };
 
 export type Installed = { versionCode: number; versionName: string | null };
+type DownloadState = {
+  id: string;
+  packageId: string;
+  versionCode: number;
+  sha256: string;
+  received: number;
+  totalBytes: number;
+  stage: 'downloading' | 'verifying' | 'downloaded' | 'failed';
+  error?: string;
+};
 export type InstallState = {
   sessionId: number;
   packageId: string;
@@ -34,12 +47,14 @@ type Installer = {
   canInstall(): Promise<boolean>;
   openInstallSettings(): Promise<void>;
   hasDownload(id: string, version: number, size: number, sha256: string): Promise<boolean>;
-  downloadApk(url: string, id: string, version: number, size: number, sha256: string): Promise<void>;
+  downloadApk(origin: string, token: string, id: string, name: string, version: number, size: number, sha256: string): Promise<void>;
+  downloadState(): Promise<DownloadState | null>;
+  clearDownloadResult(id: string): Promise<void>;
   startInstall(id: string, version: number, size: number, sha256: string): Promise<void>;
   installState(): Promise<InstallState | null>;
   launchConfirmation(): Promise<void>;
+  cancelInstall(): Promise<void>;
   clearResult(id: number): Promise<void>;
-  addListener(name: 'downloadProgress', listener: (event: { packageId: string; received: number }) => void): { remove(): void };
 };
 
 export const installer = requireNativeModule<Installer>('PayloadInstaller');
@@ -96,8 +111,9 @@ export async function getCatalog(token: string) {
   return (await request<{ apps: CatalogApp[] }>(`/v1/catalog?sdk=${device.sdk}`, token)).apps;
 }
 
-export async function getDownload(token: string, id: string, version: number) {
-  return (await request<{ url: string }>(`/v1/downloads/${id}/${version}`, token, 'POST')).url;
+export async function startDownload(token: string, app: CatalogApp, release: Release) {
+  if (!origin) throw new Error('This build needs a catalog address.');
+  await installer.downloadApk(origin, token, app.packageId, app.name, release.versionCode, release.size, release.sha256);
 }
 
 export function releaseAction(app: CatalogApp, installed?: Installed | null) {

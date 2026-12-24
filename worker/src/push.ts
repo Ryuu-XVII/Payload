@@ -57,6 +57,10 @@ async function claim(db: D1Database, now: number) {
     WHERE j.id IN (SELECT value FROM json_each(?))
       AND i.version_code < j.version_code AND r.min_sdk <= d.sdk
       AND r.deleted_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > ?)
+      AND NOT EXISTS (
+        SELECT 1 FROM releases AS newer WHERE newer.package_id = j.package_id
+          AND newer.version_code > j.version_code AND newer.min_sdk <= d.sdk
+      )
   `).bind(ids, now).all<Job>();
   const eligible = new Set(results.map(row => row.id));
   const skipped = claims.filter(row => !eligible.has(row.id));

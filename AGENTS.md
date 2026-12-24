@@ -4,6 +4,8 @@ The default build and publish workflow runs on the owner’s PC. Use the app pro
 
 Before preparing a release, run `npm run --silent payload -- inspect FILE.apk --json` and `npm run --silent payload -- app list --json`. The APK’s Android package ID identifies the target. Display names can be shared by several registered apps. The certificate fingerprint and version code provide additional verification.
 
+Leave `ANDROID_BUILD_TOOLS` unset for automatic selection of the newest complete stable version. Build Tools 35, 36 and 37 are supported. If verification fails or the CLI cannot identify exactly one APK signing certificate, stop and check the [APK signature diagnostics](README.md#apk-signature-checks). Preserve the registered fingerprint.
+
 For an already linked project, read `payload-app.json` in its project root. It contains the store origin and package ID, which are safe to commit. Check the link with `app show PACKAGE_ID --json`. Use `--project DIRECTORY` when calling the CLI from outside the app’s project.
 
 When the APK has no registered app, ask the owner to confirm the app name, icon, target store, and trusted signing certificate fingerprint before creating the registration. If a request leaves the target or publishing intent unclear, ask the owner before changing remote state. A request to build or check an APK authorizes those steps. Explicit authorization to publish a named app and version covers the upload and catalog update.

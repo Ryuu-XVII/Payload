@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, AppState, BackHandler, Keyboard, RefreshControl, ScrollView, StyleSheet, Text, TextInput, View,
+  Alert, AppState, BackHandler, Image, Keyboard, ScrollView, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import * as Notifications from 'expo-notifications';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import {
-  androidMinimum, androidRequirement, apkAction, ApiError, device, fileSize, getCatalog, getDownload, installer,
+  apkAction, ApiError, device, getCatalog, installer, startDownload,
   releaseAction, type CatalogApp, type Installed, type Release,
 } from './src/client';
-import { AppBar, AppRow, Button, Icon, Notice, Skeleton, styles, useTheme } from './src/ui';
+import { AppBar, Button, Notice, Skeleton, styles, ThemePreferenceContext, type ThemePreference, useTheme } from './src/ui';
+import { Cover } from './src/cover';
+import { Details, type Flow } from './src/details';
+import { Library, type CatalogFilter } from './src/library';
 import { useUpdateNotifications } from './src/update-notifications';
 import { SettingsPage } from './src/settings';
 
 const tokenKey = 'payload-owner-token';
+const themeKey = 'payload-theme';
 const messages: Record<string, string> = {
   success: 'Installed successfully.',
   cancelled: 'Installation was cancelled.',
@@ -26,27 +31,22 @@ const messages: Record<string, string> = {
 };
 const nativeErrors: Record<string, string> = {
   ERR_PAYLOAD_DOWNLOAD: 'The download failed. Check your connection and retry.',
+  ERR_PAYLOAD_DOWNLOAD_START: 'Could not start the download. Open Payload and retry.',
+  ERR_PAYLOAD_DOWNLOAD_INTERRUPTED: 'Android stopped the download. Tap Download to try again.',
+  ERR_PAYLOAD_DOWNLOAD_ACCESS: 'The store rejected your owner token.',
+  ERR_PAYLOAD_DOWNLOAD_UNAVAILABLE: 'This APK is no longer available. Refresh the library.',
   ERR_PAYLOAD_INTEGRITY: 'The download did not match the published APK. Retry to download it again.',
   ERR_PAYLOAD_INCOMPATIBLE: 'This APK is incompatible with this phone or does not match the selected release.',
   ERR_PAYLOAD_MISSING_APK: 'The saved APK is unavailable. Download it before installing.',
+  ERR_PAYLOAD_STORAGE: 'There is not enough free space for this APK. Free up some storage and retry.',
   ERR_PAYLOAD_STAGING: 'Android could not prepare the APK. Check available storage and retry.',
-  ERR_PAYLOAD_BUSY: 'An installation is already in progress.',
+  ERR_PAYLOAD_BUSY: 'Another download or installation is in progress.',
   ERR_PAYLOAD_OPEN: 'Android could not open this app.',
 };
 
-type Flow = {
-  id: string;
-  phase: 'permission' | 'allowed' | 'requesting' | 'downloading' | 'staging' | 'confirm' | 'installing' | 'result';
-  received?: number;
-  size?: number;
-  progress?: number;
-  outcome?: string;
-  message?: string;
-};
+const releaseKey = (release: Pick<Release, 'versionCode' | 'sha256'>) => `${release.versionCode}:${release.sha256}`;
 
-const releaseKey = (release: Release) => `${release.versionCode}:${release.sha256}`;
-
-function LibraryApp() {
+function LibraryApp({ setTheme }: { setTheme: (theme: ThemePreference) => void }) {
   const { colors, isDark } = useTheme();
   const [token, setToken] = useState<string | null>(null);
   const [input, setInput] = useState('');
@@ -58,6 +58,8 @@ function LibraryApp() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
   const [screen, setScreen] = useState<'library' | 'settings' | 'access'>('library');
+  const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<CatalogFilter>('all');
   const [checkedUpdates, setCheckedUpdates] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [selected, setSelected] = useState<string | null>(null);
@@ -67,7 +69,10 @@ function LibraryApp() {
   const currentApps = useRef<CatalogApp[]>([]);
   const catalogRun = useRef(0);
   const lookupRun = useRef(0);
+  const catalogLoadedAt = useRef(0);
   const checking = useRef(false);
+  const checkingDownload = useRef(false);
+  const askedDownloadNotifications = useRef(false);
   const startingInstall = useRef(false);
 
   const changeFlow = useCallback((value?: Flow) => {
@@ -92,10 +97,13 @@ function LibraryApp() {
     }
   }, []);
 
-  const loadCatalog = useCallback(async (key: string) => {
+  const loadCatalog = useCallback(async (key: string, quiet = false) => {
     const run = ++catalogRun.current;
-    setError(undefined);
-    setRefreshing(true);
+    catalogLoadedAt.current = Date.now();
+    if (!quiet) {
+      setError(undefined);
+      setRefreshing(true);
+    }
     try {
       const catalog = await getCatalog(key);
       if (catalogRun.current !== run) return;
@@ -103,11 +111,14 @@ function LibraryApp() {
       await lookup();
       if (catalogRun.current === run) {
         setApps(catalog);
+        setError(undefined);
         return catalog;
       }
     } catch (cause) {
       if (catalogRun.current !== run) return;
-      if (cause instanceof ApiError && cause.status === 401) {
+      catalogLoadedAt.current = 0;
+      const rejected = cause instanceof ApiError && cause.status === 401;
+      if (rejected) {
         setToken(null);
         setScreen('library');
         setApps(null);
@@ -116,7 +127,7 @@ function LibraryApp() {
         setDownloads({});
         await SecureStore.deleteItemAsync(tokenKey).catch(() => undefined);
       }
-      setError(messageFrom(cause));
+      if (!quiet || rejected) setError(messageFrom(cause));
     } finally {
       if (catalogRun.current === run) setRefreshing(false);
     }
@@ -128,6 +139,36 @@ function LibraryApp() {
     if (token) void loadCatalog(token);
   }, [loadCatalog, token]);
   const notifications = useUpdateNotifications(token, apps, installed, viewNotification);
+
+  const inspectDownload = useCallback(async () => {
+    if (checkingDownload.current) return;
+    checkingDownload.current = true;
+    try {
+      const pending = await installer.downloadState();
+      if (!pending) return;
+      const id = pending.packageId;
+      if (pending.stage === 'downloading' || pending.stage === 'verifying') {
+        const previous = currentFlow.current;
+        if (previous?.phase !== pending.stage || previous.id !== id || previous.received !== pending.received) {
+          changeFlow({ id, phase: pending.stage, received: pending.received, size: pending.totalBytes });
+        }
+        return;
+      }
+      await installer.clearDownloadResult(pending.id);
+      if (pending.stage === 'downloaded') {
+        setDownloads(previous => ({ ...previous, [id]: releaseKey(pending) }));
+        // Supersede any lookup that began before the file was saved.
+        void lookup().catch(() => undefined);
+        changeFlow({ id, phase: 'result', outcome: 'downloaded', message: 'APK downloaded and verified. Ready to install.' });
+      } else {
+        const code = pending.error ?? 'ERR_PAYLOAD_DOWNLOAD';
+        changeFlow({ id, phase: 'result', outcome: 'failed', message: nativeErrors[code] ?? nativeErrors.ERR_PAYLOAD_DOWNLOAD });
+        if (token && ['ERR_PAYLOAD_DOWNLOAD_ACCESS', 'ERR_PAYLOAD_DOWNLOAD_UNAVAILABLE'].includes(code)) void loadCatalog(token);
+      }
+    } finally {
+      checkingDownload.current = false;
+    }
+  }, [changeFlow, loadCatalog, lookup, token]);
 
   useEffect(() => {
     SecureStore.getItemAsync(tokenKey).then(saved => {
@@ -152,7 +193,7 @@ function LibraryApp() {
           ? `Payload updated to version ${device.versionName ?? device.versionCode}.`
           : messages[outcome] ?? messages.failed;
         changeFlow({ id: pending.packageId, phase: 'result', outcome, message });
-      } else if (pending && currentFlow.current?.phase !== 'downloading') {
+      } else if (pending && currentFlow.current?.phase !== 'downloading' && currentFlow.current?.phase !== 'verifying') {
         const phase = pending.stage === 'confirm' ? 'confirm' : pending.stage === 'preparing' ? 'staging' : 'installing';
         const previous = currentFlow.current;
         if (previous?.phase !== phase || previous.id !== pending.packageId || previous.progress !== pending.progress) {
@@ -166,10 +207,12 @@ function LibraryApp() {
 
   useEffect(() => {
     const check = () => void inspectInstall().catch(() => undefined);
+    const checkDownload = () => void inspectDownload().catch(() => undefined);
     const foreground = AppState.addEventListener('change', state => {
       if (state !== 'active') return;
       void lookup().catch(() => undefined);
       check();
+      checkDownload();
       const previous = currentFlow.current;
       if (previous?.phase === 'permission') {
         void installer.canInstall().then(allowed => {
@@ -177,24 +220,42 @@ function LibraryApp() {
         }).catch(() => undefined);
       }
     });
-    const progress = installer.addListener('downloadProgress', event => {
-      const state = currentFlow.current;
-      if (state?.id === event.packageId && state.phase === 'downloading') {
-        changeFlow({ ...state, received: event.received });
-      }
-    });
-    const poll = setInterval(() => {
-      const phase = currentFlow.current?.phase;
-      if (AppState.currentState === 'active' && (phase === 'confirm' || phase === 'staging' || phase === 'installing')) check();
-    }, 250);
     check();
-    return () => {
-      foreground.remove();
-      progress.remove();
-      clearInterval(poll);
-    };
-  }, [changeFlow, inspectInstall, lookup]);
+    checkDownload();
+    return () => foreground.remove();
+  }, [changeFlow, inspectDownload, inspectInstall, lookup]);
 
+  // Pick up new releases when the owner returns to Payload.
+  useEffect(() => {
+    if (!token) return;
+    const foreground = AppState.addEventListener('change', state => {
+      const phase = currentFlow.current?.phase;
+      const idle = !phase || phase === 'result' || phase === 'permission' || phase === 'allowed';
+      if (state === 'active' && idle && Date.now() - catalogLoadedAt.current > 10 * 60_000) void loadCatalog(token, true);
+    });
+    return () => foreground.remove();
+  }, [loadCatalog, token]);
+
+  const activePhase = flow?.phase;
+  useEffect(() => {
+    const inspect = activePhase === 'downloading' || activePhase === 'verifying' ? inspectDownload
+      : activePhase === 'confirm' || activePhase === 'staging' || activePhase === 'installing' ? inspectInstall : undefined;
+    if (!inspect) return;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const update = (state: string) => {
+      clearInterval(timer);
+      if (state === 'active') timer = setInterval(() => void inspect().catch(() => undefined), 250);
+    };
+    const listener = AppState.addEventListener('change', update);
+    update(AppState.currentState);
+    return () => {
+      clearInterval(timer);
+      listener.remove();
+    };
+  }, [activePhase, inspectDownload, inspectInstall]);
+
+  const app = apps?.find(item => item.packageId === selected);
+  const viewingApp = !!app;
   useEffect(() => {
     const back = BackHandler.addEventListener('hardwareBackPress', () => {
       if (screen === 'access' && token) {
@@ -203,7 +264,7 @@ function LibraryApp() {
         setError(undefined);
         return true;
       }
-      if (selected) {
+      if (viewingApp) {
         setSelected(null);
         return true;
       }
@@ -215,7 +276,7 @@ function LibraryApp() {
       return false;
     });
     return () => back.remove();
-  }, [screen, selected, token]);
+  }, [screen, token, viewingApp]);
 
   async function connect() {
     const key = input.trim();
@@ -227,11 +288,14 @@ function LibraryApp() {
       const catalog = await getCatalog(key);
       await SecureStore.setItemAsync(tokenKey, key);
       ++catalogRun.current;
+      catalogLoadedAt.current = Date.now();
       currentApps.current = catalog;
       await lookup();
       setApps(catalog);
       setToken(key);
       setInput('');
+      setQuery('');
+      setFilter('all');
       setScreen(token ? 'settings' : 'library');
       setRefreshing(false);
     } catch (cause) {
@@ -241,7 +305,7 @@ function LibraryApp() {
     }
   }
 
-  const busy = flow?.phase === 'requesting' || flow?.phase === 'downloading'
+  const busy = flow?.phase === 'downloading' || flow?.phase === 'verifying'
     || flow?.phase === 'staging' || flow?.phase === 'confirm' || flow?.phase === 'installing';
   const isDownloaded = (app: CatalogApp) => !!app.compatible && downloads[app.packageId] === releaseKey(app.compatible);
 
@@ -294,13 +358,16 @@ function LibraryApp() {
     setSelected(id);
     try {
       if (action === 'Download') {
-        changeFlow({ id, phase: 'requesting' });
-        const url = await getDownload(token, id, release.versionCode);
         changeFlow({ id, phase: 'downloading', received: 0, size: release.size });
-        await installer.downloadApk(url, id, release.versionCode, release.size, release.sha256);
-        ++lookupRun.current;
-        setDownloads(previous => ({ ...previous, [id]: releaseKey(release) }));
-        changeFlow({ id, phase: 'result', outcome: 'downloaded', message: 'APK downloaded and verified. Ready to install.' });
+        await startDownload(token, app, release);
+        if (device.sdk >= 33 && !askedDownloadNotifications.current) {
+          void Notifications.getPermissionsAsync().then(permission => {
+            if (!permission.granted && permission.canAskAgain && AppState.currentState === 'active') {
+              askedDownloadNotifications.current = true;
+              return Notifications.requestPermissionsAsync();
+            }
+          }).catch(() => undefined);
+        }
         return;
       }
       changeFlow({ id, phase: 'staging' });
@@ -313,8 +380,8 @@ function LibraryApp() {
       } else {
         const missing = code === 'ERR_PAYLOAD_MISSING_APK' || code === 'ERR_PAYLOAD_INTEGRITY';
         if (missing) {
-          ++lookupRun.current;
           setDownloads(previous => ({ ...previous, [id]: undefined }));
+          void lookup().catch(() => undefined);
         }
         const message = action !== 'Download' && !missing ? `${messageFrom(cause)} The APK is still saved.` : messageFrom(cause);
         changeFlow({ id, phase: 'result', outcome: 'failed', message });
@@ -334,32 +401,32 @@ function LibraryApp() {
   function confirm(id: string) {
     void installer.launchConfirmation().then(() => inspectInstall())
       .catch(() => {
-        changeFlow({ id, phase: 'confirm', message: 'Could not open the Android installer. Try again.' });
+        // Keep the progress value so the next poll does not replace this message.
+        changeFlow({ id, phase: 'confirm', progress: currentFlow.current?.progress, message: 'Could not open the Android installer. Try again.' });
         void inspectInstall().catch(() => undefined);
       });
   }
 
-  const app = apps?.find(item => item.packageId === selected);
   const flowApp = apps?.find(item => item.packageId === flow?.id);
   const self = apps?.find(item => item.packageId === device.packageId);
   const selfUpdate = self && releaseAction(self) === 'Update' ? self : undefined;
-  const otherApps = apps?.filter(item => item.packageId !== device.packageId) ?? [];
-  const groups = apps ? [
-    { title: 'Payload update', items: selfUpdate ? [selfUpdate] : [] },
-    { title: 'Updates available', items: otherApps.filter(item => releaseAction(item, installed[item.packageId]) === 'Update') },
-    { title: 'Catalog', items: otherApps.filter(item => releaseAction(item, installed[item.packageId]) !== 'Update') },
-  ] : [];
+  const viewingDetails = !!token && screen !== 'access' && !!app;
 
   return (
-    <SafeAreaView style={[styles.safe, { backgroundColor: colors.surface }]}>
-      <StatusBar style={isDark ? 'light' : 'dark'} />
+    <SafeAreaView edges={viewingDetails ? ['left', 'right', 'bottom'] : undefined}
+      style={[styles.safe, { backgroundColor: colors.surface }]}>
+      <StatusBar style={isDark || viewingDetails ? 'light' : 'dark'} />
       {!token || screen === 'access' ? (
         <>
           <AppBar title={token ? 'Owner access' : 'Payload'} branded={!token} backLabel="Back to settings"
             back={token ? () => { setScreen('settings'); setInput(''); setError(undefined); } : undefined} />
           <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={[styles.center, styles.content, layout.access]}>
             {starting ? <Skeleton /> : <>
-              <Text accessibilityRole="header" style={[styles.title, { color: colors.ink }]}>{token ? 'Owner access' : 'Connect to Payload'}</Text>
+              {!token && <View style={layout.welcome}>
+                <Cover variant="welcome" />
+                <Image accessible={false} source={require('./assets/logo.png')} style={layout.welcomeLogo} />
+              </View>}
+              <Text accessibilityRole="header" style={[styles.title, { color: colors.ink }]}>{token ? 'Replace token' : 'Connect to Payload'}</Text>
               <Text style={[styles.body, { color: colors.muted }]}>
                 {token ? 'Enter a new owner token to replace the one saved on this device.' : 'Enter your owner access token to open the private app library.'}
               </Text>
@@ -373,20 +440,20 @@ function LibraryApp() {
                 onChangeText={setInput}
                 placeholder="Paste token"
                 placeholderTextColor={colors.muted}
-                selectionColor={colors.accent}
+                selectionColor={colors.highlight}
                 returnKeyType="go"
                 onSubmitEditing={() => void connect()}
                 style={[layout.input, { color: colors.ink, borderColor: colors.line, backgroundColor: colors.panel }]}
               />
               {error && <Notice message={error} error />}
-              <Button onPress={() => void connect()} disabled={submitting || !input.trim()}>
+              <Button onPress={() => void connect()} disabled={submitting || !input.trim()} icon={token ? 'save' : 'unlock'}>
                 {submitting ? 'Connecting…' : token ? 'Save token' : 'Connect'}
               </Button>
             </>}
           </ScrollView>
         </>
       ) : app ? (
-        <Details
+        <Details key={app.packageId}
           app={app}
           installed={app.packageId === device.packageId ? device : installed[app.packageId]}
           downloaded={isDownloaded(app)}
@@ -398,9 +465,11 @@ function LibraryApp() {
           act={() => void act(app)}
           settings={() => settings(app.packageId)}
           confirm={() => confirm(app.packageId)}
+          cancel={() => void installer.cancelInstall().then(inspectInstall).catch(() => undefined)}
         />
       ) : screen === 'settings' ? (
         <SettingsPage
+          setTheme={setTheme}
           back={() => { setScreen('library'); setError(undefined); }}
           updateVersion={selfUpdate?.compatible?.versionName}
           checkUpdates={() => {
@@ -419,188 +488,25 @@ function LibraryApp() {
           signingOut={signingOut}
         />
       ) : (
-        <>
-          <AppBar title="Payload" branded right={<Button type="text" onPress={() => {
-            setCheckedUpdates(false);
-            setScreen('settings');
-          }}>Settings</Button>} />
-          <ScrollView
-            refreshControl={<RefreshControl refreshing={refreshing && apps !== null}
-              onRefresh={() => void loadCatalog(token)} colors={[colors.accent]} progressBackgroundColor={colors.panel} />}
-            contentContainerStyle={[styles.center, styles.content, layout.library]}
-          >
-            <Text accessibilityRole="header" style={[styles.title, { color: colors.ink }]}>Library</Text>
-            {!selfUpdate && <View style={layout.progressLabel}>
-              <Text style={[styles.small, { color: colors.muted, flex: 1 }]}>
-                Payload {device.versionName ?? device.versionCode}
-              </Text>
-              <Button type="text" disabled={refreshing || busy} onPress={() => void loadCatalog(token)}>Check for updates</Button>
-            </View>}
-            {error && <View style={layout.messageActions}>
-              <Notice message={error} error />
-              <Button type="tonal" onPress={() => void loadCatalog(token)}>Retry</Button>
-            </View>}
-            {flow && (busy || flow.phase === 'result') && (
-              <View style={layout.messageActions}>
-                <Notice error={flow.phase === 'result' && !['success', 'cancelled', 'downloaded'].includes(flow.outcome ?? '')}
-                  message={flow.phase === 'result' ? flow.message ?? messages.failed
-                    : `${flowApp?.name ?? flow.id} ${['requesting', 'downloading'].includes(flow.phase) ? 'download' : 'installation'} in progress.`} />
-                {flowApp && (flow.id !== device.packageId || flow.outcome !== 'success')
-                  && <Button type="tonal" onPress={() => setSelected(flow.id)}>View details</Button>}
-              </View>
-            )}
-            {apps === null && !error && <Skeleton />}
-            {apps && !otherApps.length && !selfUpdate && <View style={layout.empty}>
-              <Text style={[styles.sectionTitle, { color: colors.ink }]}>No published apps</Text>
-              <Text style={[styles.body, { color: colors.muted }]}>Publish your first APK from your computer or CI, then pull down to refresh.</Text>
-              <Button type="tonal" onPress={() => void loadCatalog(token)}>Refresh library</Button>
-            </View>}
-            {groups.filter(group => group.items.length).map(group => (
-              <View key={group.title} style={layout.group}>
-                <Text accessibilityRole="header" style={[styles.sectionTitle, { color: colors.ink }]}>{group.title}</Text>
-                {group.items.map(item => <AppRow key={item.packageId} app={item}
-                  installed={item.packageId === device.packageId ? device : installed[item.packageId]}
-                  downloaded={isDownloaded(item)}
-                  busy={busy}
-                  details={() => setSelected(item.packageId)}
-                  act={() => void act(item)} />)}
-              </View>
-            ))}
-          </ScrollView>
-        </>
+        <Library
+          apps={apps} installed={installed} isDownloaded={isDownloaded}
+          refreshing={refreshing} busy={busy} error={error}
+          query={query} setQuery={setQuery} filter={filter} setFilter={setFilter}
+          refresh={() => void loadCatalog(token)}
+          settings={() => { setCheckedUpdates(false); setScreen('settings'); }}
+          select={setSelected} act={item => void act(item)}
+          activity={flow && (busy || flow.phase === 'result') && (
+            <View style={layout.messageActions}>
+              <Notice error={flow.phase === 'result' && !['success', 'cancelled', 'downloaded'].includes(flow.outcome ?? '')}
+                message={flow.phase === 'result' ? flow.message ?? messages.failed
+                  : `${flowApp?.name ?? flow.id} ${flow.phase === 'downloading' ? 'download' : flow.phase === 'verifying' ? 'verification' : 'installation'} in progress.`} />
+              {flowApp && (flow.id !== device.packageId || flow.outcome !== 'success')
+                && <Button compact type="tonal" onPress={() => setSelected(flow.id)}>View details</Button>}
+            </View>
+          )}
+        />
       )}
     </SafeAreaView>
-  );
-}
-
-function Details({ app, installed, downloaded, flow, busy, openError, back, backLabel, act, settings, confirm }: {
-  app: CatalogApp;
-  installed?: Installed | null;
-  downloaded: boolean;
-  flow?: Flow;
-  busy: boolean;
-  openError?: string;
-  back: () => void;
-  backLabel?: string;
-  act: () => void;
-  settings: () => void;
-  confirm: () => void;
-}) {
-  const { colors } = useTheme();
-  const action = apkAction(app, installed, downloaded);
-  const fallback = app.compatible && app.compatible.versionCode !== app.latest.versionCode ? app.compatible : null;
-  const facts = [
-    ['Installed', installed ? installed.versionName || String(installed.versionCode) : installed === null ? 'Not installed' : 'Checking…'],
-    ['Latest', app.latest.versionName],
-    ...(fallback ? [['For this phone', fallback.versionName]] : []),
-    ['APK size', fileSize((fallback ?? app.latest).size)],
-    ...(downloaded && action !== 'Open' ? [['Download', 'Ready to install']] : []),
-  ];
-  const phase = flow?.phase;
-  const downloadProgress = phase === 'downloading' && flow?.size
-    ? Math.min(100, Math.floor((flow.received ?? 0) / flow.size * 100)) : undefined;
-  const installProgress = flow?.progress === undefined ? undefined
-    : Math.max(0, Math.min(100, Math.floor(flow.progress * 100)));
-  const installing = phase === 'staging' || phase === 'installing' || phase === 'confirm';
-  const progress = phase === 'downloading' ? downloadProgress : installing ? installProgress : undefined;
-  let status: string | undefined;
-  let button: string | null = action;
-  let press = act;
-  let disabled = busy && action !== 'Open';
-  switch (flow?.phase) {
-    case 'permission':
-      status = 'In Android settings, turn on Allow from this source for Payload. Then return here to continue.';
-      button = 'Open Android settings';
-      press = settings;
-      break;
-    case 'allowed':
-      status = 'Android now allows installs from Payload.';
-      break;
-    case 'requesting':
-      status = 'Preparing your download…';
-      button = null;
-      break;
-    case 'downloading':
-      status = downloadProgress === 100 ? 'Verifying the downloaded APK…'
-        : `Downloading · ${fileSize(flow.received ?? 0)} of ${fileSize(flow.size ?? 0)}`;
-      button = null;
-      break;
-    case 'confirm':
-      status = flow.message ?? (app.packageId === device.packageId
-        ? 'Confirm the update in Android, then reopen Payload.'
-        : 'The APK is ready. Review and confirm the installation in Android.');
-      button = 'Continue in Android';
-      press = confirm;
-      disabled = false;
-      break;
-    case 'staging':
-      status = 'Preparing APK for Android…';
-      button = null;
-      break;
-    case 'installing':
-      status = progress === 100 ? 'Finalizing installation…' : 'Android is installing the app…';
-      button = null;
-      break;
-    case 'result':
-      status = flow.message;
-      if (downloaded && !['success', 'downloaded'].includes(flow.outcome ?? '') && status && !status.includes('The APK is still saved.')) {
-        status += ' The downloaded APK is ready to retry.';
-      }
-      break;
-  }
-  return (
-    <>
-      <AppBar title="App details" back={back} backLabel={backLabel} />
-      <ScrollView contentContainerStyle={[styles.center, styles.content, layout.detail]}>
-        <View style={layout.identity}>
-          <Icon app={app} large />
-          <Text accessibilityRole="header" style={[styles.title, layout.appName, { color: colors.ink }]}>{app.name}</Text>
-        </View>
-        <View style={[layout.facts, { borderColor: colors.line }]}>
-          {facts.map(([label, value]) => <View key={label} style={layout.fact}>
-            <Text style={[styles.small, layout.factLabel, { color: colors.muted }]}>{label}</Text>
-            <Text style={[styles.body, layout.factValue, { color: colors.ink }]}>{value}</Text>
-          </View>)}
-        </View>
-        {app.latest.minSdk > device.sdk && <Notice message={
-          fallback ? `The latest release needs ${androidMinimum(app.latest.minSdk)}. You can install version ${fallback.versionName} on this phone.`
-            : androidRequirement(app.latest.minSdk)
-        } />}
-        <View style={layout.notes}>
-          <Text accessibilityRole="header" style={[styles.sectionTitle, { color: colors.ink }]}>Release notes</Text>
-          {fallback && <Text style={[styles.small, { color: colors.muted }]}>Version {app.latest.versionName} · Latest</Text>}
-          <Text selectable style={[styles.body, { color: colors.ink }]}>{app.latest.notes.trim() || 'No release notes provided.'}</Text>
-        </View>
-        {fallback && <View style={layout.notes}>
-          <Text accessibilityRole="header" style={[styles.sectionTitle, { color: colors.ink }]}>Version {fallback.versionName} notes</Text>
-          <Text selectable style={[styles.body, { color: colors.ink }]}>{fallback.notes.trim() || 'No release notes provided.'}</Text>
-        </View>}
-      </ScrollView>
-      {(status || openError || button) && <View style={[layout.dock, { backgroundColor: colors.panel, borderColor: colors.line }]}>
-        <ScrollView bounces={false} style={layout.dockScroll} contentContainerStyle={[styles.center, layout.dockContents]}>
-          {openError && <Notice message={openError} error />}
-          {status && (progress !== undefined ? (
-            <View style={layout.progress}>
-              <View style={layout.progressLabel}>
-                <Text style={[styles.small, { color: colors.ink, flex: 1 }]}>{status}</Text>
-                <Text style={[styles.small, { color: colors.ink }]}>{progress}%</Text>
-              </View>
-              <View accessibilityRole="progressbar" accessibilityLabel={installing ? 'APK installation' : 'APK download'}
-                accessibilityValue={{ min: 0, max: 100, now: progress }}
-                style={[layout.progressTrack, { backgroundColor: colors.track }]}>
-                <View style={[layout.progressFill, { backgroundColor: colors.accent, width: `${progress}%` }]} />
-              </View>
-            </View>
-          ) : installing && phase !== 'confirm' ? (
-            <View style={[layout.progress, layout.progressLabel]}>
-              <Text style={[styles.small, { color: colors.ink }]}>{status}</Text>
-              <ActivityIndicator accessibilityLabel="APK installation" color={colors.accent} />
-            </View>
-          ) : <Notice message={status} error={phase === 'result' && !['success', 'cancelled', 'downloaded'].includes(flow?.outcome ?? '')} />)}
-          {button && <Button onPress={press} disabled={disabled}>{button}</Button>}
-        </ScrollView>
-      </View>}
-    </>
   );
 }
 
@@ -611,29 +517,32 @@ function messageFrom(error: unknown) {
 }
 
 export default function App() {
-  return <SafeAreaProvider><LibraryApp /></SafeAreaProvider>;
+  const [theme, setTheme] = useState<ThemePreference>(() => {
+    try {
+      const saved = SecureStore.getItem(themeKey);
+      if (saved === 'light' || saved === 'device') return saved;
+    } catch { /* Use the default theme when local storage is unavailable. */ }
+    return 'dark';
+  });
+  function changeTheme(value: ThemePreference) {
+    setTheme(value);
+    void SecureStore.setItemAsync(themeKey, value).catch(() => {
+      Alert.alert('Theme changed for this session', 'Could not save the theme on this device.');
+    });
+  }
+  return (
+    <SafeAreaProvider>
+      <ThemePreferenceContext.Provider value={theme}>
+        <LibraryApp setTheme={changeTheme} />
+      </ThemePreferenceContext.Provider>
+    </SafeAreaProvider>
+  );
 }
 
 const layout = StyleSheet.create({
-  access: { paddingTop: 38, gap: 16 },
+  access: { paddingTop: 16, gap: 16 },
+  welcome: { aspectRatio: 2.1, justifyContent: 'center', overflow: 'hidden', borderRadius: 22, padding: 22 },
+  welcomeLogo: { width: 76, height: 76, borderRadius: 20 },
   input: { minHeight: 54, borderWidth: 1, borderRadius: 12, fontSize: 16, paddingHorizontal: 15, paddingVertical: 10 },
-  library: { paddingTop: 20, gap: 25 },
-  group: { gap: 2 },
-  empty: { gap: 14, alignItems: 'flex-start' },
   messageActions: { gap: 8, alignItems: 'flex-start' },
-  detail: { paddingTop: 26, gap: 24 },
-  identity: { flexDirection: 'row', alignItems: 'center', gap: 16 },
-  appName: { flex: 1, fontSize: 30 },
-  facts: { borderTopWidth: StyleSheet.hairlineWidth, borderBottomWidth: StyleSheet.hairlineWidth, paddingVertical: 13, gap: 9 },
-  fact: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'baseline', gap: 14 },
-  factLabel: { flex: 1 },
-  factValue: { flex: 1, textAlign: 'right', fontWeight: '600', fontVariant: ['tabular-nums'] },
-  notes: { gap: 9 },
-  dock: { borderTopWidth: StyleSheet.hairlineWidth, maxHeight: '59%' },
-  dockScroll: { flexGrow: 0 },
-  dockContents: { paddingVertical: 10, paddingHorizontal: 22, gap: 8 },
-  progress: { gap: 9, paddingVertical: 7 },
-  progressLabel: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
-  progressTrack: { height: 7, borderRadius: 4, overflow: 'hidden' },
-  progressFill: { height: '100%', borderRadius: 4 },
 });

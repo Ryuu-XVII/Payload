@@ -32,15 +32,46 @@ export function certificateFingerprint(value) {
   return digest;
 }
 
-function signerDigests(verification) {
-  return [...verification.matchAll(/^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]{64})\s*$/gmi)]
-    .map(match => match[1].toLowerCase());
+// Build Tools 37 labels the signer by scheme. SDK-targeted signers also
+// include a range, which distinguishes records even when the scheme is the same.
+const singleSigner = /^(?:Signer #1|Signer:|V(?:1|2|3\.[01]) Signer:)$/i;
+const sdkSigner = /^(?:Signer|V3\.[01] Signer:) \(minSdkVersion=\d+(?: \(dev release=true\))?, maxSdkVersion=\d+\)$/i;
+const ambiguousSigner = 'The APK has multiple or ambiguous signers. Payload requires exactly one signing certificate.';
+// Only standalone inspection can report a verified signer without a trusted fingerprint.
+const inspectOnly = Symbol('inspect');
+
+function signerDigest(verification) {
+  let signer;
+  let digest;
+  for (const raw of verification.split(/\r?\n/)) {
+    const line = raw.trim().replace(/[ \t]+/g, ' ');
+    if (/^Number of signers:/i.test(line) && !/^Number of signers: 1$/i.test(line)) {
+      throw new Error(ambiguousSigner);
+    }
+    if (/^(?:WARNING|INFO):/i.test(line)) continue;
+    const record = line.match(/^(?:(.+?) )?certificate (.+)$/i);
+    if (!record) continue;
+    const [, label, field] = record;
+    // A source stamp identifies the distributor separately from the APK signer.
+    if (/^Source Stamp Signer:?$/i.test(label)) continue;
+    if (signer && label !== signer) throw new Error(ambiguousSigner);
+    if (!singleSigner.test(label) && !sdkSigner.test(label)) {
+      throw new Error('Cannot parse apksigner output. Unrecognized APK signing certificate label.');
+    }
+    signer = label;
+    if (/^(?:DN|SHA-1 digest|MD5 digest):/i.test(field)) continue;
+    const match = field.match(/^SHA-256 digest:\s+([0-9a-f]{64})$/i);
+    if (!match) throw new Error('Cannot parse apksigner output. Invalid APK signing certificate digest.');
+    if (digest) throw new Error(ambiguousSigner);
+    digest = match[1].toLowerCase();
+  }
+  if (!digest) throw new Error('Cannot parse apksigner output. Missing APK signing certificate SHA-256 digest.');
+  return digest;
 }
 
 export function readApkMetadata(badging, manifest, verification, expected) {
-  const expectedDigest = certificateFingerprint(expected);
-  const signers = signerDigests(verification);
-  if (signers.length !== 1 || signers[0] !== expectedDigest) {
+  const certificateSha256 = signerDigest(verification);
+  if (expected !== inspectOnly && certificateSha256 !== certificateFingerprint(expected)) {
     throw new Error('The APK signature does not match the expected signing certificate.');
   }
   if (/^application-debuggable\s*$/m.test(badging)) throw new Error('Use a release APK with debugging disabled.');
@@ -59,15 +90,13 @@ export function readApkMetadata(badging, manifest, verification, expected) {
       || !versionName || !Number.isSafeInteger(minSdk) || minSdk <= 0) {
     throw new Error('Cannot read the APK package ID, version, or minimum Android SDK.');
   }
-  return { packageId, versionCode, versionName, minSdk, certificateSha256: expectedDigest };
+  return { packageId, versionCode, versionName, minSdk, certificateSha256 };
 }
 
-export async function inspectApk(path, expected) {
+export async function inspectApk(path, expected = inspectOnly) {
   const { badging, manifest, verification } = await apkDetails(resolve(path));
-  const signers = signerDigests(verification);
-  if (signers.length !== 1) throw new Error('Expected one verified APK signing certificate.');
   return {
-    ...readApkMetadata(badging, manifest, verification, expected ?? signers[0]),
+    ...readApkMetadata(badging, manifest, verification, expected),
     name: badging.match(/^application-label:'(.*)'\r?$/m)?.[1] ?? null,
   };
 }

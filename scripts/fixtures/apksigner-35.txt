@@ -1,0 +1,4 @@
+Signer #1 certificate DN: CN=Payload Test
+Signer #1 certificate SHA-256 digest: edededededededededededededededededededededededededededededededed
+Signer #1 certificate SHA-1 digest: edededededededededededededededededededed
+Signer #1 certificate MD5 digest: edededededededededededededededed

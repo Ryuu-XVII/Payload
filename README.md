@@ -50,7 +50,7 @@ Keep the Worker’s HTTPS URL. The 15-minute UTC Cron Trigger comes from the Wor
 
 Use your app project’s local build tools to produce a signed, standalone release APK. That APK can also come from EAS or CI. The publisher uses the same upload and catalog workflow in each case.
 
-From this directory, run `npm ci` for the CLI. Install Java and Android SDK Build Tools. The CLI checks the usual Windows SDK and JDK locations automatically. Set `ANDROID_HOME` or `ANDROID_BUILD_TOOLS` and `JAVA_HOME` for custom installations.
+From this directory, run `npm ci` for the CLI. Install Java and Android SDK Build Tools. Payload checks the usual Windows SDK and JDK locations and selects the newest installed stable Build Tools version with both `aapt` and `apksigner`. For custom locations, set `ANDROID_HOME` and `JAVA_HOME`. Set `ANDROID_BUILD_TOOLS` only to select a specific Build Tools directory. If you pinned 36.0.0 as a workaround, remove that override to restore automatic selection.
 
 ```powershell
 npm run --silent payload -- inspect ./release.apk --json
@@ -66,6 +66,16 @@ Register each app once. Set its Android package ID and a fingerprint from your t
 Linking writes a `payload-app.json` file with the store origin and package ID. Existing links are preserved. You can pass `--app` for a one-off command or publish from the linked project with the `payload` executable. To make the executable available outside this repository, run `npm link` here once. Running `npm run publish:apk -- ...` in this repository also calls the publisher.
 
 The CLI checks the APK package ID, registered signing fingerprint, and version before uploading. Notes are optional UTF-8 text up to 20,000 characters. The upload goes directly to private R2 before the Worker commits it to the catalog. Re-running a publication after an interruption is safe. Publish one build per app at a time. A losing concurrent attempt with different bytes can leave an unreferenced object in R2. The current workflow expects the registered signing certificate for updates. Preserve your key and keep an encrypted backup. [Android signing and updates](https://developer.android.com/studio/publish/app-signing)
+
+### APK signature checks
+
+`inspect`, `publish --dry-run` and `publish` all run [`apksigner verify --verbose --print-certs`](https://developer.android.com/tools/apksigner#verify). Payload recognizes numbered signer labels from Build Tools 35 and 36 and scheme labels such as `V3.0 Signer:` from 37. It requires exactly one APK signing certificate SHA-256 digest. Public-key hashes and source stamps cannot identify the app. Multiple signer records, including separate keys for different Android versions, stop publication.
+
+- **APK signature verification failed** means `apksigner` failed. Check its diagnostic and the signed release artifact.
+- **Cannot parse apksigner output** means the tool succeeded but Payload could not identify a valid signing certificate. Check the Build Tools version and the output of `apksigner verify --verbose --print-certs FILE.apk`.
+- **Certificate mismatch** means the verified fingerprint differs from the expected one. Check the selected package ID and original signing key before retrying.
+
+### Monitor a publication
 
 The terminal shows a live upload bar with the percentage and MiB sent. After the upload, Payload confirms that the release was added to the store.
 
@@ -95,9 +105,13 @@ Provide these values through the environment or CI secret store:
 
 ## Build and install Payload
 
+The large card at the top of the library changes every hour. New apps and updates take it first, then it rotates through everything you can open or install. Payload also checks for new releases when you return to it after ten minutes or more. Tap the artwork or an app's name to review its details. Search by name or package ID, or use the sliders next to **Catalog** to filter by installation and download status. Choose **Dark**, **Light** or **Device** in **Settings → Appearance**. [Design and assets](DESIGN.md)
+
 Payload checks the installed versions of catalog apps directly on the phone, including apps installed outside Payload. Its private Android build declares `QUERY_ALL_PACKAGES` so newly published package IDs are visible as soon as they enter the catalog. The store package name defaults to `app.payload.store`. Choose its permanent identity before the first signed release. [Android package visibility](https://developer.android.com/training/package-visibility/declaring)
 
-Tap **Download** to save and verify the APK, then **Install** or **Install update** to open an Android install session. Payload keeps one verified APK per app in private storage. A failed or cancelled installation leaves it available for another install attempt. The installation bar shows Android’s session progress while Android provides it and prompts the user when confirmation is required. [Android installer sessions](https://developer.android.com/reference/android/content/pm/PackageInstaller.SessionInfo)
+Tap **Download** to save the APK. Payload verifies it as soon as the download finishes, then shows **Install** or **Install update**. Tap that to open an Android install session. Payload keeps one verified APK per app in private storage. A failed or cancelled installation leaves it available for another install attempt. The installation bar shows Android’s session progress while Android provides it and prompts the user when confirmation is required. If you leave Android's prompt without answering, use **Cancel installation** to start over. [Android installer sessions](https://developer.android.com/reference/android/content/pm/PackageInstaller.SessionInfo)
+
+APK downloads continue when you leave Payload. The **APK downloads** notification shows progress and announces when the APK is ready. Give Payload notification permission in Android to see it. The download service runs only while transferring or verifying the APK and stops when it finishes or fails. [Android foreground service types](https://developer.android.com/develop/background-work/services/fgs/service-types)
 
 ### Local release on Windows
 

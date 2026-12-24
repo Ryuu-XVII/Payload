@@ -86,6 +86,29 @@ test('update pushes target installed compatible versions and respect opt-out, re
   assert.equal(await db.prepare('SELECT token FROM push_devices WHERE token = ?').bind(address('rotated')).first(), null);
 });
 
+test('only the newest compatible release is announced', async t => {
+  const harness = await workerHarness();
+  const { mf } = harness;
+  t.after(() => mf.dispose());
+  assert.equal((await register(mf)).status, 201);
+  const send = async candidate => {
+    await put(harness, candidate);
+    assert.equal((await publish(mf, candidate.body)).status, 201);
+  };
+  await send(release(1, 24));
+  for (const [name, sdk] of [['new-android', 36], ['old-android', 30]]) {
+    assert.equal((await call(mf, '/v1/update-notifications', {
+      method: 'PUT', token: ownerToken,
+      body: { token: `fixture-fcm-registration:${name}`, sdk, installed: [{ packageId, versionCode: 1 }] },
+    })).status, 200);
+  }
+  await send(release(2, 24));
+  await send(release(3, 34));
+  const { deliveries } = await (await call(mf, `/__test_push?now=${Date.now() + 1000}`)).json();
+  assert.deepEqual(deliveries.map(job => [job.token.split(':')[1], job.versionCode]).sort(),
+    [['new-android', 3], ['old-android', 2]]);
+});
+
 test('private catalog, publish-first upload, large objects, immutable retries and concurrent publishers', async t => {
   const harness = await workerHarness();
   const { mf, db, bucket } = harness;
@@ -142,7 +165,10 @@ test('successive releases keep separate deadlines, cap links, and retry expired 
   const repeat = await publish(mf, releases[0].body);
   assert.deepEqual(await repeat.json(), { status: 'already-published', expiresAt: first.expires_at });
   assert.equal((await rows(db))[0].expires_at, first.expires_at);
-  assert.equal((await readCatalog(mf))[0].compatible.versionCode, 2);
+  const [listed] = await readCatalog(mf);
+  assert.equal(listed.compatible.versionCode, 2);
+  assert.equal(listed.publishedAt, current.published_at);
+  assert.equal(listed.firstPublishedAt, first.published_at);
 
   const deadline = Date.now() + 60_400;
   await db.prepare('UPDATE releases SET expires_at = ? WHERE version_code = 2').bind(deadline).run();

@@ -212,6 +212,8 @@ async function publish(request: Request, env: Env, preflight: boolean) {
 async function catalog(env: Env, sdk: number) {
   const { results } = await env.DB.prepare(`
     SELECT package_id AS packageId, app_name AS name, icon, ${publicColumns},
+      published_at AS publishedAt,
+      (SELECT MIN(published_at) FROM releases WHERE package_id = current.package_id) AS firstPublishedAt,
       CASE WHEN current.min_sdk > ? THEN (
         SELECT json_object(
           'versionCode', version_code, 'versionName', version_name, 'minSdk', min_sdk,
@@ -233,10 +235,12 @@ async function catalog(env: Env, sdk: number) {
     size: number;
     sha256: string;
     expiresAt: number | null;
+    publishedAt: number;
+    firstPublishedAt: number;
     fallback: string | null;
   }>();
-  return reply({ apps: results.map(({ packageId, name, icon, fallback, ...latest }) => ({
-    packageId, name, icon, latest,
+  return reply({ apps: results.map(({ packageId, name, icon, publishedAt, firstPublishedAt, fallback, ...latest }) => ({
+    packageId, name, icon, publishedAt, firstPublishedAt, latest,
     compatible: latest.minSdk <= sdk ? latest : fallback ? JSON.parse(fallback) : null,
   })) });
 }

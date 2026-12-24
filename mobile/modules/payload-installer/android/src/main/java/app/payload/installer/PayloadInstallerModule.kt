@@ -1,9 +1,7 @@
 package app.payload.installer
 
 import android.app.PendingIntent
-import android.content.Context
 import android.content.Intent
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
@@ -16,12 +14,7 @@ import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
-import java.io.File
-import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URI
 import java.security.MessageDigest
-import java.util.concurrent.atomic.AtomicBoolean
 
 class PayloadInstallerModule : Module() {
   private val context get() = requireNotNull(appContext.reactContext).applicationContext
@@ -31,7 +24,10 @@ class PayloadInstallerModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("PayloadInstaller")
-    Events("downloadProgress")
+
+    OnCreate {
+      appContext.reactContext?.applicationContext?.let { ApkDownloadService.dismissStaleProgress(it) }
+    }
 
     Function("device") {
       val ownPackage = requireNotNull(installedPackage(context.packageName))
@@ -60,14 +56,19 @@ class PayloadInstallerModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("hasDownload") { id: String, version: Double, size: Double, sha256: String ->
-      downloadedApk(id, version.toLong(), sha256).let { it.isFile && it.length() == size.toLong() }
+      downloadedApk(context, id, version.toLong(), sha256).let { it.isFile && it.length() == size.toLong() }
     }
 
-    AsyncFunction("downloadApk") { url: String, id: String, version: Double, size: Double, sha256: String ->
-      withTransfer {
-        saveDownload(url, id, version.toLong(), size.toLong(), sha256)
-      }
-    }
+    AsyncFunction("downloadApk") { origin: String, token: String, id: String, name: String,
+      version: Double, size: Double, sha256: String ->
+      ApkDownloadService.enqueue(context, DownloadRequest(origin, token, id, name, version.toLong(), size.toLong(), sha256))
+    }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("downloadState") { ApkDownloadService.status() }.runOnQueue(Queues.MAIN)
+
+    AsyncFunction("clearDownloadResult") { id: String ->
+      ApkDownloadService.clearResult(context, id)
+    }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("startInstall") { id: String, version: Double, size: Double, sha256: String ->
       withTransfer {
@@ -86,6 +87,14 @@ class PayloadInstallerModule : Module() {
       InstallState.write(context, current.put("stage", "waiting"))
     }.runOnQueue(Queues.MAIN)
 
+    AsyncFunction("cancelInstall") {
+      // Android reports the abandoned session as cancelled, or ignores this once it has started installing.
+      InstallState.read(context)?.takeIf { it.getString("stage") in listOf("confirm", "waiting") }?.let {
+        runCatching { context.packageManager.packageInstaller.abandonSession(it.getInt("sessionId")) }
+      }
+      Unit
+    }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("clearResult") { id: Int ->
       val current = InstallState.read(context)
       if (current?.optString("stage") == "finished") InstallState.forget(context, id)
@@ -102,10 +111,6 @@ class PayloadInstallerModule : Module() {
     null
   }
 
-  @Suppress("DEPRECATION")
-  private fun versionCode(info: PackageInfo): Long =
-    if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong() and 0xffffffffL
-
   private fun state(): Map<String, Any>? {
     val current = InstallState.read(context) ?: return null
     val sessionId = current.getInt("sessionId")
@@ -119,7 +124,7 @@ class PayloadInstallerModule : Module() {
     }
     val installer = context.packageManager.packageInstaller
     val session = if (stage == "finished") null else installer.getSessionInfo(sessionId)
-    if (!busy.get() && stage != "finished") {
+    if (!transferBusy.get() && stage != "finished") {
       if (session == null && missingSessionId != sessionId) {
         missingSessionId = sessionId
         missingSince = SystemClock.elapsedRealtime()
@@ -147,40 +152,12 @@ class PayloadInstallerModule : Module() {
   }
 
   private inline fun withTransfer(work: () -> Unit) {
-    if (!busy.compareAndSet(false, true)) throw failure("BUSY", "An install is already in progress.")
+    if (!transferBusy.compareAndSet(false, true)) throw failure("BUSY", "Another APK operation is in progress.")
     try {
       if (InstallState.read(context) != null) throw failure("BUSY", "Finish the current install first.")
       work()
     } finally {
-      busy.set(false)
-    }
-  }
-
-  private fun downloadedApk(id: String, version: Long, sha256: String): File {
-    require(packagePattern.matches(id) && version > 0 && digestPattern.matches(sha256))
-    return File(File(context.noBackupFilesDir, "payload-downloads/$id"), "$version-$sha256.apk")
-  }
-
-  private fun saveDownload(url: String, id: String, version: Long, size: Long, sha256: String) {
-    val apk = downloadedApk(id, version, sha256)
-    if (apk.isFile && apk.length() == size) return
-    val directory = requireNotNull(apk.parentFile)
-    val partial = File(directory, "download.part.apk")
-    try {
-      directory.mkdirs()
-      download(url, partial, id, size, sha256)
-      @Suppress("DEPRECATION")
-      val archive = context.packageManager.getPackageArchiveInfo(partial.path, 0)
-      if (archive == null || archive.packageName != id || versionCode(archive) != version ||
-        (archive.applicationInfo?.minSdkVersion ?: Int.MAX_VALUE) > Build.VERSION.SDK_INT) {
-        throw failure("INCOMPATIBLE", "This APK is incompatible or does not match the selected release.")
-      }
-      if (!partial.renameTo(apk)) throw IOException("Could not save the APK")
-      directory.listFiles()?.filter { it != apk && it.extension == "apk" }?.forEach { it.delete() }
-    } catch (error: IOException) {
-      throw failure("DOWNLOAD", "Could not save the APK. Check available storage and retry.")
-    } finally {
-      partial.delete()
+      transferBusy.set(false)
     }
   }
 
@@ -189,7 +166,7 @@ class PayloadInstallerModule : Module() {
     if (id == context.packageName && version <= versionCode(requireNotNull(installedPackage(id)))) {
       throw failure("CURRENT_VERSION", "Payload is already running this version or a newer one.")
     }
-    val apk = downloadedApk(id, version, sha256)
+    val apk = downloadedApk(context, id, version, sha256)
     if (!apk.isFile || apk.length() != size) throw failure("MISSING_APK", "Download the APK before installing.")
     val installer = context.packageManager.packageInstaller
     var sessionId: Int? = null
@@ -235,6 +212,7 @@ class PayloadInstallerModule : Module() {
           (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
         val receiver = PendingIntent.getBroadcast(context, created, callback, flags)
         session.commit(receiver.intentSender)
+        ApkDownloadService.dismissResult(context)
         completeCommit(created)
       }
     } catch (error: Exception) {
@@ -257,62 +235,4 @@ class PayloadInstallerModule : Module() {
     }
   }
 
-  private fun download(address: String, file: File, id: String, size: Long, expected: String) {
-    val digest = MessageDigest.getInstance("SHA-256")
-    var total = 0L
-    try {
-      val uri = URI(address)
-      val debug = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-      val local = uri.host in listOf("127.0.0.1", "localhost", "10.0.2.2")
-      if (uri.scheme != "https" && !(debug && local && uri.scheme == "http")) {
-        throw IOException("Invalid download protocol")
-      }
-      val connection = uri.toURL().openConnection() as HttpURLConnection
-      try {
-        connection.connectTimeout = 20_000
-        connection.readTimeout = 30_000
-        connection.instanceFollowRedirects = false
-        connection.useCaches = false
-        connection.setRequestProperty("Accept-Encoding", "identity")
-        if (connection.responseCode != 200) throw IOException("Download request failed")
-        var lastUpdate = 0L
-        connection.inputStream.use { input ->
-          file.outputStream().buffered().use { output ->
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-              val count = input.read(buffer)
-              if (count < 0) break
-              total += count
-              if (total > size) throw failure("INTEGRITY", "The APK did not match its expected size.")
-              digest.update(buffer, 0, count)
-              output.write(buffer, 0, count)
-              val now = SystemClock.elapsedRealtime()
-              if (total == size || now - lastUpdate >= 250) {
-                sendEvent("downloadProgress", mapOf("packageId" to id, "received" to total.toDouble()))
-                lastUpdate = now
-              }
-            }
-          }
-        }
-      } finally {
-        connection.disconnect()
-      }
-    } catch (error: Exception) {
-      if (error is CodedException) throw error
-      throw failure("DOWNLOAD", "The download failed. Check your connection and retry.")
-    }
-    if (total < size) throw failure("DOWNLOAD", "The download ended early. Retry to download the full APK.")
-    val actual = digest.hex()
-    if (actual != expected) throw failure("INTEGRITY", "The download did not pass its SHA-256 check. Retry.")
-  }
-
-  private fun MessageDigest.hex() = digest().joinToString("") { "%02x".format(it) }
-
-  private fun failure(code: String, message: String) = CodedException("ERR_PAYLOAD_$code", message, null)
-
-  companion object {
-    private val packagePattern = Regex("[A-Za-z][\\w]*(\\.[A-Za-z][\\w]*)+")
-    private val digestPattern = Regex("[a-f0-9]{64}")
-    private val busy = AtomicBoolean(false)
-  }
 }

@@ -33,17 +33,22 @@ export async function apkTools(env = androidEnvironment()) {
   return { aapt: join(directory, aapt), signer: join(directory, 'lib', 'apksigner.jar'), java: javaTool('java', env) };
 }
 
-export async function apkDetails(path) {
-  const tools = await apkTools();
+function runTool(command, args, failure) {
   const options = { encoding: 'utf8', maxBuffer: 20 * 1024 ** 2, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] };
   try {
-    return {
-      badging: execFileSync(tools.aapt, ['dump', 'badging', path], options),
-      manifest: execFileSync(tools.aapt, ['dump', 'xmltree', path, 'AndroidManifest.xml'], options),
-      verification: execFileSync(tools.java, ['-jar', tools.signer, 'verify', '--print-certs', path], options),
-    };
+    return execFileSync(command, args, options);
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error('Android tools could not start. Check your Java and SDK paths.');
-    throw new Error(`Android could not inspect or verify the APK. ${String(error.stderr || '').trim()}`);
+    throw new Error(`${failure} ${error.stderr || ''}`.trim());
   }
+}
+
+export async function apkDetails(path) {
+  const { aapt, java, signer } = await apkTools();
+  return {
+    badging: runTool(aapt, ['dump', 'badging', path], 'aapt could not read the APK metadata.'),
+    manifest: runTool(aapt, ['dump', 'xmltree', path, 'AndroidManifest.xml'], 'aapt could not read the APK manifest.'),
+    verification: runTool(java, ['-jar', signer, 'verify', '--verbose', '--print-certs', path],
+      'APK signature verification failed (apksigner).'),
+  };
 }
